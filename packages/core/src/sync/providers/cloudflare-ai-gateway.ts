@@ -259,6 +259,11 @@ export const cloudflareAiGateway = {
   sourceID(source) {
     return source.catalog.model_id;
   },
+  // Curation skips are filtered out in fetchModels, so every skip that reaches here
+  // is an unmapped model that needs a lab file or a curated base_model.
+  missingModelID(source) {
+    return sourceBase(source) === undefined ? source.catalog.model_id : undefined;
+  },
   skippedNotice(ids) {
     if (ids.length === 0) return [];
     return [
@@ -316,9 +321,9 @@ export const cloudflareAiGateway = {
     const id = source.catalog.model_id;
     const curated = curation.models[id] ?? {};
     const isText = source.catalog.task === TEXT_GENERATION;
-    // A new model with no lab file is reported in the PR instead of failing
+    // A new model with no lab file opens a missing-model issue instead of failing
     // the whole sync; an existing file still fails loudly if its lab is gone.
-    const base = curated.base_model ?? (isText ? resolveBaseModel(id) : resolveMediaBaseModel(id));
+    const base = sourceBase(source);
     if (base === undefined && context.authored(id) === undefined) return undefined;
     if (!isText) {
       const catalog = source.catalog as MediaCatalogModel;
@@ -361,6 +366,12 @@ export const cloudflareAiGateway = {
     };
   },
 } satisfies SyncProvider<SourceModel>;
+
+function sourceBase(source: SourceModel) {
+  const id = source.catalog.model_id;
+  return curation.models[id]?.base_model
+    ?? (source.catalog.task === TEXT_GENERATION ? resolveBaseModel(id) : resolveMediaBaseModel(id));
+}
 
 export function buildCloudflareAiGatewayModel(
   catalog: CatalogModel,
@@ -572,7 +583,8 @@ export function routeModalities(
     const input = [
       ...(fields.some((field) => TEXT_FIELD.test(field)) ? ["text"] : []),
       ...kinds.flatMap(([kind, pattern]) => {
-        if (!fields.some((field) => pattern.test(field))) return [];
+        // A fixed enum is a setting (Kling Motion Control's audio: original|off), not a media input.
+        if (!fields.some((field) => pattern.test(field) && enumValues(properties[field]) === undefined)) return [];
         const mimes = labInput.filter((mime) => mime.startsWith(`${kind}/`));
         if (mimes.length === 0) throw new Error(`the route takes ${kind} input but the lab lists no ${kind} MIME types; curate modalities`);
         return mimes;
@@ -708,8 +720,18 @@ export function mediaCost(
       megapixels[key] = value;
     } else if (key === "input_megapixel") {
       set(side("image", "input"), "megapixel", value, key);
+    } else if (type === "video" && key === "default" && pricing.default_audio !== undefined) {
+      // The base is what a request that leaves audio unset is billed: the sound price when the
+      // schema's sound field defaults to on, else the silent one.
+      const soundOn = soundDefaultOn(schemaInput);
+      set(side("video", "output"), "second", soundOn ? pricing.default_audio : value, soundOn ? "default_audio" : key);
+      videoOverrides.push(soundOn
+        ? { when: [{ generate_audio: { equals: false } }], price: value, key }
+        : { when: [{ generate_audio: { equals: true } }], price: pricing.default_audio, key: "default_audio" });
     } else if (type === "video" && key === "default") {
       set(side("video", "output"), "second", value, key);
+    } else if (type === "video" && key === "default_audio" && pricing.default !== undefined) {
+      continue;
     } else if (clip !== null) {
       const [, res, seconds, flag] = clip;
       const when: CostWhenV2[] = [{ resolution: { equals: resolution(res!) } }];
@@ -841,6 +863,11 @@ export function mediaCost(
     }
   }
   return { cost: cost as CostV2 };
+}
+
+function soundDefaultOn(schemaInput: unknown) {
+  const { sound, generate_audio } = schemaProperties(schemaInput) as Record<string, { default?: unknown } | undefined>;
+  return sound?.default === "on" || generate_audio?.default === true;
 }
 
 // The request's own spelling of a catalog pricing label (720p → "720P"), from the
@@ -1122,7 +1149,7 @@ function waitForRetry(delay: number, signal: AbortSignal | null | undefined) {
     if (signal?.aborted) return reject(signal.reason);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal.reason);
+      reject(signal?.reason);
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
